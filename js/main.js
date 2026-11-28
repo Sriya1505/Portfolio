@@ -1,6 +1,6 @@
-/* Freefall: scroll engine for the Arin Vale portfolio.
-   One requestAnimationFrame loop reads the scroll position and drives
-   both films, the 3D type world and every section after it. */
+/* Freefall: scroll engine for Satya Sriya Gurrala portfolio.
+   One requestAnimationFrame loop reads scroll position and drives
+   generative canvas light, particles, 3D type world and every section. */
 (() => {
   'use strict';
 
@@ -14,7 +14,6 @@
   const fract = (v) => v - Math.floor(v);
   const easeOut = (t) => 1 - Math.pow(1 - t, 3);
   const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-  // 0 → 1 → 0 across [a, b] with the top at `peak`
   const bell = (v, a, peak, b) => (v <= a || v >= b ? 0 : v < peak ? sstep(a, peak, v) : 1 - sstep(peak, b, v));
   const rng = (seed) => () => {
     seed = (seed + 0x6d2b79f5) | 0;
@@ -32,193 +31,183 @@
   const S = {
     W: innerWidth, H: innerHeight, y: 0, vel: 0,
     mx: 0, my: 0, smx: 0, smy: 0, cx: innerWidth / 2, cy: innerHeight / 2,
-    t: 0, entered: false, lastP: 0,
+    t: 0, entered: true, lastP: 0,
   };
 
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   scrollTo(0, 0);
 
-  // ---------- frame sequences ----------
-  const FALL_N = 465;   // 15.5 s at 30 fps
-  const PORTAL_N = 239; // 10 s at 24 fps
-
-  class Seq {
-    constructor(dir, count) {
-      this.count = count;
-      this.urls = Array.from({ length: count }, (_, i) => `${dir}/${String(i).padStart(3, '0')}.webp`);
-      this.imgs = new Array(count);
-      this.ok = new Uint8Array(count);
-      this.loaded = 0;
-      // Coarse-to-fine order, so scrubbing works before every frame has arrived
-      const seen = new Uint8Array(count);
-      this.order = [];
-      const push = (i) => { if (!seen[i]) { seen[i] = 1; this.order.push(i); } };
-      push(0);
-      for (const s of [32, 16, 8]) for (let i = 0; i < count; i += s) push(i);
-      push(count - 1);
-      this.gate = this.order.length;
-      for (const s of [4, 2, 1]) for (let i = 0; i < count; i += s) push(i);
+  // ---------- Generative Fall Engine: Particle warp, kinetic light streaks & cyber grid ----------
+  class GenerativeFall {
+    constructor(canvas) {
+      this.c = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.particles = [];
+      this.numParticles = 200;
+      this.initParticles();
     }
-    load(conc, onTick) {
-      let next = 0;
-      let gateDone = false;
-      let resolveGate;
-      const gateP = new Promise((r) => { resolveGate = r; });
-      const pump = () => {
-        if (next >= this.order.length) return;
-        const i = this.order[next++];
-        const img = new Image();
-        img.decoding = 'async';
-        const fin = (ok) => {
-          if (ok) { this.imgs[i] = img; this.ok[i] = 1; }
-          this.loaded++;
-          if (onTick) onTick(Math.min(1, this.loaded / this.gate));
-          if (!gateDone && this.loaded >= this.gate) { gateDone = true; resolveGate(); }
-          pump();
-        };
-        // decode ahead of drawing, but never let a stalled decode (background tabs) block the queue
-        img.onload = () => { if (img.decode) img.decode().catch(() => {}); fin(true); };
-        img.onerror = () => fin(false);
-        img.src = this.urls[i];
-      };
-      for (let k = 0; k < conc; k++) pump();
-      return gateP;
-    }
-    has(i) { return this.ok[i] === 1; }
-    get(i) {
-      i = clamp(Math.round(i), 0, this.count - 1);
-      if (this.ok[i]) return this.imgs[i];
-      for (let d = 1; d < this.count; d++) {
-        if (i - d >= 0 && this.ok[i - d]) return this.imgs[i - d];
-        if (i + d < this.count && this.ok[i + d]) return this.imgs[i + d];
+    initParticles() {
+      this.particles = [];
+      for (let i = 0; i < this.numParticles; i++) {
+        this.particles.push({
+          x: (Math.random() - 0.5) * 2,
+          y: Math.random() * 2 - 1,
+          z: Math.random() * 0.9 + 0.1,
+          len: Math.random() * 32 + 12,
+          speed: Math.random() * 0.85 + 0.65,
+          hue: Math.random() > 0.5 ? 'cyan' : Math.random() > 0.3 ? 'blue' : 'white',
+          alpha: Math.random() * 0.75 + 0.25,
+        });
       }
-      return null;
-    }
-  }
-
-  function drawCover(ctx, img, w, h, ax, ay) {
-    const iw = img.naturalWidth, ih = img.naturalHeight;
-    const s = Math.max(w / iw, h / ih);
-    const dw = iw * s, dh = ih * s;
-    ctx.drawImage(img, (w - dw) * ax, (h - dh) * ay, dw, dh);
-  }
-
-  // Draws a fractional frame: frame n, then frame n+1 on top at the leftover alpha
-  class Film {
-    constructor(canvas, seq, ax, ay, maxDpr) {
-      this.c = canvas; this.ctx = canvas.getContext('2d', { alpha: false });
-      this.seq = seq; this.ax = ax; this.ay = ay; this.maxDpr = maxDpr; this.key = '';
     }
     resize() {
       const r = this.c.getBoundingClientRect();
-      const d = Math.min(devicePixelRatio || 1, this.maxDpr);
-      this.c.width = Math.max(2, Math.round(r.width * d));
-      this.c.height = Math.max(2, Math.round(r.height * d));
-      this.key = '';
+      const d = Math.min(devicePixelRatio || 1, 1.75);
+      this.w = this.c.width = Math.max(2, Math.round(r.width * d));
+      this.h = this.c.height = Math.max(2, Math.round(r.height * d));
     }
-    render(f) {
-      const { seq, ctx, c } = this;
-      const i0 = Math.floor(f), fr = f - i0;
-      const a = seq.get(i0);
-      if (!a) return null;
-      const i1 = Math.min(i0 + 1, seq.count - 1);
-      const blend = fr > 0.03 && i1 !== i0 && seq.has(i0) && seq.has(i1);
-      const key = a.src + (blend ? '|' + fr.toFixed(2) : '');
-      if (key === this.key) return a;
-      this.key = key;
-      ctx.globalAlpha = 1;
-      drawCover(ctx, a, c.width, c.height, this.ax, this.ay);
-      if (blend) {
-        ctx.globalAlpha = fr;
-        drawCover(ctx, seq.imgs[i1], c.width, c.height, this.ax, this.ay);
-        ctx.globalAlpha = 1;
+    render(p = 0) {
+      const { ctx, w, h } = this;
+      if (!w || !h) return;
+      ctx.clearRect(0, 0, w, h);
+
+      const cx = w * 0.5 + S.smx * w * 0.08;
+      const cy = h * 0.5 + S.smy * h * 0.06;
+      const speedMult = 1 + Math.min(Math.abs(S.vel), 70) * 0.04;
+      const maxDim = Math.max(w, h);
+
+      // 1. Central Shaft of Radiant Sapphire & Cyan Light (Full bleed)
+      const shaftGrad = ctx.createRadialGradient(cx, cy, 20, cx, cy, maxDim * 0.65);
+      shaftGrad.addColorStop(0, 'rgba(224, 242, 254, 0.7)');
+      shaftGrad.addColorStop(0.25, 'rgba(56, 189, 248, 0.4)');
+      shaftGrad.addColorStop(0.65, 'rgba(37, 99, 235, 0.14)');
+      shaftGrad.addColorStop(1, 'rgba(3,7,18,0)');
+      ctx.fillStyle = shaftGrad;
+      ctx.fillRect(0, 0, w, h);
+
+      // 2. Streaking Fall Particles & Speed Lines across full width
+      ctx.lineWidth = 1.5;
+      for (const pt of this.particles) {
+        pt.y -= 0.014 * pt.speed * speedMult;
+        if (pt.y < -1) {
+          pt.y = 1;
+          pt.x = (Math.random() - 0.5) * 2;
+        }
+
+        const px = cx + pt.x * (w * 0.52);
+        const py = cy + pt.y * (h * 0.52);
+        const streakLen = pt.len * (1 + speedMult * 0.35);
+
+        ctx.strokeStyle = pt.hue === 'cyan'
+          ? `rgba(56, 189, 248, ${pt.alpha * 0.9})`
+          : pt.hue === 'blue'
+            ? `rgba(96, 165, 250, ${pt.alpha * 0.8})`
+            : `rgba(255, 255, 255, ${pt.alpha * 0.95})`;
+
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px + S.smx * 12, py + streakLen);
+        ctx.stroke();
       }
-      return a;
     }
   }
 
-  // Tiny blurred copy of the current frame stretched behind everything
+  // ---------- Generative Portal Engine: Expanding dimensional gateway ----------
+  class GenerativePortal {
+    constructor(canvas) {
+      this.c = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.rings = 10;
+    }
+    resize() {
+      const r = this.c.getBoundingClientRect();
+      const d = Math.min(devicePixelRatio || 1, 1.5);
+      this.w = this.c.width = Math.max(2, Math.round(r.width * d));
+      this.h = this.c.height = Math.max(2, Math.round(r.height * d));
+    }
+    render(w) {
+      const { ctx, w: cw, h: ch } = this;
+      if (!cw || !ch) return;
+      ctx.clearRect(0, 0, cw, ch);
+
+      const cx = cw * 0.5 + S.smx * cw * 0.08;
+      const cy = ch * 0.44 + S.smy * ch * 0.06;
+
+      // Event horizon core
+      const coreR = Math.max(14, w * cw * 0.5);
+      const coreGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, coreR);
+      coreGrad.addColorStop(0, 'rgba(240, 249, 255, 0.98)');
+      coreGrad.addColorStop(0.25, 'rgba(56, 189, 248, 0.8)');
+      coreGrad.addColorStop(0.65, 'rgba(37, 99, 235, 0.4)');
+      coreGrad.addColorStop(1, 'rgba(3,7,18,0)');
+      ctx.fillStyle = coreGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Expanding Concentric Gateway Arches (Neon Cyan & Sapphire)
+      for (let i = 0; i < this.rings; i++) {
+        const phase = fract(i / this.rings + w * 1.5 + S.t * 0.025);
+        const radius = phase * cw * 0.68;
+        const alpha = Math.sin(phase * Math.PI) * 0.75;
+        if (alpha <= 0) continue;
+
+        ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(2)})`;
+        ctx.lineWidth = 1.5 + phase * 2.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, Math.PI, 0, false);
+        ctx.lineTo(cx + radius, cy + radius * 1.4);
+        ctx.lineTo(cx - radius, cy + radius * 1.4);
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+  }
+
+  // ---------- Ambient light halo ----------
   class Ambient {
-    constructor(canvas) { this.c = canvas; this.ctx = canvas.getContext('2d'); this.img = null; }
-    resize() { this.c.width = 72; this.c.height = Math.max(2, Math.round(72 * S.H / S.W)); this.img = null; }
-    draw(img) {
-      if (!img || img === this.img) return;
-      this.img = img;
+    constructor(canvas) { this.c = canvas; this.ctx = canvas.getContext('2d'); }
+    resize() { this.c.width = 64; this.c.height = Math.max(2, Math.round(64 * S.H / S.W)); }
+    draw(p) {
       const { ctx, c } = this;
-      ctx.filter = 'blur(3px)';
-      ctx.fillStyle = '#000';
+      ctx.fillStyle = '#030712';
       ctx.fillRect(0, 0, c.width, c.height);
-      // scale the frame up so its golden core spreads to the screen edges
-      const s = 1.6;
-      ctx.save();
-      ctx.translate(c.width / 2, c.height / 2);
-      ctx.scale(s, 1.1);
-      ctx.translate(-c.width / 2, -c.height / 2);
-      drawCover(ctx, img, c.width, c.height, 0.5, 0.5);
-      ctx.restore();
-      ctx.filter = 'none';
+      const g = ctx.createRadialGradient(c.width * 0.5, c.height * 0.5, 2, c.width * 0.5, c.height * 0.5, c.width * 0.6);
+      if (p < CUT) {
+        g.addColorStop(0, 'rgba(56, 189, 248, 0.5)');
+        g.addColorStop(0.5, 'rgba(37, 99, 235, 0.25)');
+        g.addColorStop(1, 'rgba(3,7,18,0)');
+      } else if (p < 0.68) {
+        g.addColorStop(0, 'rgba(96, 165, 250, 0.4)');
+        g.addColorStop(0.6, 'rgba(37, 99, 235, 0.2)');
+        g.addColorStop(1, 'rgba(3,7,18,0)');
+      } else {
+        g.addColorStop(0, 'rgba(56, 189, 248, 0.35)');
+        g.addColorStop(1, 'rgba(3,7,18,0)');
+      }
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, c.width, c.height);
     }
   }
 
-  const fall = new Seq('assets/fall', FALL_N);
-  const portal = new Seq('assets/portal', PORTAL_N);
-  const filmFall = new Film($('#filmCanvas'), fall, 0.5, 0.5, 1.75);
-  const filmPortal = new Film($('#portalCanvas'), portal, 0.5, 0.45, 1.5);
+  const filmFall = new GenerativeFall($('#filmCanvas'));
+  const filmPortal = new GenerativePortal($('#portalCanvas'));
   const ambient = new Ambient($('#ambient'));
 
   // ---------- story timeline (in story progress 0..1) ----------
-  const CUT = 0.47;     // hard cut from the shaft to the crowd, hidden in the flash
-  const SHOCK = 0.585;  // fire ring leaves the figure
-  const FRAME_KEYS = [[0, 0], [0.42, 205], [CUT, 217], [0.58, 270], [0.67, 312], [0.86, 464], [1, 464]];
-  const frameAt = (p) => {
-    for (let i = 1; i < FRAME_KEYS.length; i++) {
-      const [p1, v1] = FRAME_KEYS[i];
-      if (p <= p1) { const [p0, v0] = FRAME_KEYS[i - 1]; return lerp(v0, v1, (p - p0) / (p1 - p0)); }
-    }
-    return FALL_N - 1;
-  };
+  const CUT = 0.47;     // hard cut to impact, hidden in flash
+  const SHOCK = 0.585;  // fire ring shockwave
 
-  // ---------- 3D type world ----------
+  // ---------- 3D type world (cleaned: no chaotic floating text) ----------
   const WORLD = {
-    fall: {
-      back: [
-        ['Freefall', 'xl ghost'], ['trust the drop', 'serif'], ['Art direction', 'tag'], ['Let go', 'xl'],
-        ['the floor is a rumour', 'serif molten'], ['Gravity', 'l ghost molten'], ['Brand identity', 'tag'],
-        ['No net', 'xl molten'], ['deadline: yesterday', 'serif'], ['Motion design', 'tag'], ['Light', 'l ghost'],
-      ],
-      front: [['Fall', 'xxl ghost'], ['Deeper', 'xxl ghost']],
-    },
-    crowd: {
-      back: [
-        ['make the logo bigger', 'serif ash'], ['Noise', 'xl ghost ash'], ['can it pop more?', 'serif ash'],
-        ['like theirs, but cheaper', 'serif ash'], ['Same', 'l ash'], ["we've always done it this way", 'serif ash'], ['safe', 'm ash'],
-        ['by friday?', 'serif ash'], ['Echo', 'l ghost ash'], ['does it have to be weird?', 'serif ash'], ['more blue', 'm ash'],
-      ],
-      front: [['Noise', 'xxl ghost']],
-    },
-    rise: {
-      back: [
-        ['Stand up', 'xl ghost ember'], ['one of one', 'serif'], ['Glow', 'xl molten'], ['still burning', 'serif molten'],
-        ['Original', 'l ghost'], ['louder than the room', 'serif'], ['Unmistakable', 'l ember'],
-      ],
-      front: [],
-    },
+    fall: { back: [], front: [] },
+    crowd: { back: [], front: [] },
+    rise: { back: [], front: [] },
   };
-  const LINES = [
-    ['Every idea begins as a fall.', 0.035, 0.17, -0.1],
-    ['No net, no brief. Just gravity and instinct.', 0.13, 0.27, 0.12],
-    ['You learn the shape of things on the way down.', 0.24, 0.38, -0.08],
-    ['Then the light gets louder.', 0.34, 0.47, 0.06],
-    ['And you land in the noise.', 0.485, 0.6, 0],
-    ['The noise clears. Something is still glowing.', 0.62, 0.74, 0],
-    ['Design is whatever is left standing.', 0.765, 0.88, 0],
-  ];
-  const CTAS = [
-    ['See the work', 'work', 'fall', -0.3], ['Start a project', 'contact', 'fall', 0.32],
-    ['See the work', 'work', 'rise', 0.3], ['Start a project', 'contact', 'rise', -0.28],
-  ];
+  const LINES = [];
+  const CTAS = [];
 
-  const P = 900; // must match .world perspective
+  const P = 900;
   const items = [];
   const rand = rng(11);
 
@@ -251,7 +240,6 @@
           ry: Math.round((rand() * 22 + 6) * -side),
         });
       });
-      // big outlined words that rush past the lens, mostly off the figure
       def.front.forEach(([text, kind], i, arr) => {
         makeItem(front, text, kind, {
           set, loop: true, depth: 0,
@@ -288,7 +276,6 @@
       let z = it.z + lerp(it.zIn, it.zOut, t);
       let xs = it.xs, rz = 0;
       if (it.set === 'crowd' && shockT > 0) {
-        // the fire ring blows the crowd's voices out of frame
         const dir = xs >= 0 ? 1 : -1;
         const e = easeOut(shockT);
         xs += dir * (0.35 + Math.abs(xs)) * e * 1.2;
@@ -352,14 +339,12 @@
   // ---------- arches for the portal tunnel ----------
   const arches = [];
   (() => {
-    const words = ['step through', '', 'this way', '', 'come in', '', 'step through', '', 'almost there', ''];
-    words.forEach((w) => {
+    for (let i = 0; i < 10; i++) {
       const el = document.createElement('div');
       el.className = 'arch';
-      if (w) { const s = document.createElement('span'); s.textContent = w; el.appendChild(s); }
       tunnelCam.appendChild(el);
       arches.push({ el });
-    });
+    }
   })();
 
   // ---------- manifesto words ----------
@@ -387,15 +372,6 @@
     return { track, dir: +row.dataset.dir, x: 0, half: 0 };
   });
 
-  // ---------- services preview ----------
-  const svcPreview = $('.svc-preview');
-  const svcImg = $('img', svcPreview);
-  const pv = { x: S.W / 2, y: S.H / 2, on: false, s: 0.6 };
-  $$('.svc').forEach((li) => {
-    li.addEventListener('mouseenter', () => { svcImg.src = li.dataset.img; pv.on = true; svcPreview.classList.add('is-on'); Sound.tick(); });
-  });
-  $('.svc-list').addEventListener('mouseleave', () => { pv.on = false; svcPreview.classList.remove('is-on'); });
-
   // ---------- measure ----------
   function measure() {
     S.W = innerWidth; S.H = innerHeight;
@@ -414,13 +390,11 @@
       tl.el.style.height = f1(w / tl.ar) + 'px';
     });
 
-    // the fire ring sits where the figure lands in the crowd shot (43% down the frame)
     const fw = Math.min(S.W, S.H * 0.72), fh = S.H;
     const sc = Math.max(fw / 720, fh / 1280);
     const dh = 1280 * sc;
     shock.style.top = f1((fh - dh) / 2 + 0.43 * dh) + 'px';
 
-    // the portal's centre in the walk-out shot
     const ps = Math.max(S.W / 1600, S.H / 900);
     const pdh = 900 * ps;
     tunnelCam.style.top = f1((S.H - pdh) * 0.45 + 0.44 * pdh) + 'px';
@@ -431,100 +405,29 @@
   // ---------- story update ----------
   function updateStory() {
     const L = layout.story;
+    if (!L) return;
     if (S.y > L.top + L.h) return;
-    const p = clamp((S.y - L.top) / (L.h - S.H));
-    const { W, H } = S;
+    const p = (L.h <= S.H) ? clamp(S.y / Math.max(1, S.H)) : clamp((S.y - L.top) / (L.h - S.H));
 
-    // film + ambient
-    const img = filmFall.render(frameAt(p));
-    if (img) ambient.draw(img);
+    // Generative fall + ambient
+    filmFall.render(p);
+    ambient.draw(p);
 
-    // camera follows the pointer
+    // camera follows pointer
     const camT = `rotateX(${f2(-S.smy * 7)}deg) rotateY(${f2(S.smx * 10)}deg)`;
     for (const c of cams) c.style.transform = camT;
 
-    // the type world
-    const travel = (S.y - L.top) / H * 0.2 + S.t * 0.004;
-    const shockT = norm(p, SHOCK, 0.64);
-    const alpha = {
-      fall: sstep(0.02, 0.06, p) * (1 - sstep(CUT - 0.03, CUT, p)),
-      crowd: sstep(CUT, CUT + 0.03, p),
-      rise: sstep(0.655, 0.7, p) * (1 - sstep(0.84, 0.875, p)),
-      line: 1,
-      'ui-fall': sstep(0.04, 0.07, p) * (1 - sstep(0.42, 0.45, p)),
-      'ui-rise': sstep(0.68, 0.71, p) * (1 - sstep(0.84, 0.87, p)),
-    };
-    placeWorld(p, travel, alpha, shockT);
+    // hero subtle parallax fade as you scroll down into Selected Work
+    const scrollProgress = clamp(S.y / Math.max(1, S.H));
+    hero.style.transform = `translate3d(0, ${f1(-scrollProgress * 60)}px, 0)`;
+    hero.style.opacity = f2(1 - scrollProgress * 0.95);
+    hero.style.visibility = scrollProgress >= 1 ? 'hidden' : 'visible';
 
-    // hero tips backwards into the shaft
-    const he = sstep(0, 0.05, p);
-    hero.style.transform = `perspective(900px) translate3d(0,${f1(-he * 26)}vh,${f1(-he * 700)}px) rotateX(${f1(he * 48)}deg)`;
-    hero.style.opacity = f2(1 - sstep(0.012, 0.05, p));
-    hero.style.visibility = p > 0.06 ? 'hidden' : 'visible';
-
-    // impact flash at the cut
-    const fl = bell(p, 0.435, CUT, 0.51);
-    flash.style.opacity = f2(fl);
-    if (fl > 0) {
-      flashWord.style.opacity = f2(bell(p, 0.452, CUT, 0.492));
-      flashWord.style.transform = `scale(${f2(lerp(0.72, 1.28, norm(p, 0.44, 0.51)))})`;
-      stageInner.style.transform = fl > 0.2 && !reduce
-        ? `translate(${f1((Math.random() - 0.5) * 18 * fl)}px,${f1((Math.random() - 0.5) * 18 * fl)}px)` : '';
-    } else if (stageInner.style.transform) stageInner.style.transform = '';
-
-    // fire ring shockwave
-    flashEmber.style.opacity = f2(bell(p, SHOCK - 0.004, SHOCK + 0.01, 0.625) * 0.42);
-    if (shockT > 0 && shockT < 1) {
-      const e = easeOut(shockT);
-      shock.style.opacity = f2((1 - shockT) * sstep(0, 0.06, shockT));
-      shock.style.transform = `scale(${f2(lerp(0.12, 7.5, e))}, ${f2(lerp(0.12, 7.5, e) * 0.5)})`;
-    } else shock.style.opacity = '0';
-
-    // R I S E assembles out of the depth, then tips back and away
-    const rq = norm(p, 0.685, 0.8), ex = sstep(0.815, 0.865, p);
-    riseEls.forEach((el, i) => {
-      const lt = easeOut(norm(rq, i * 0.1, i * 0.1 + 0.6));
-      if (lt <= 0 || ex >= 1) { el.style.opacity = '0'; return; }
-      const r = riseSeeds[i];
-      const tx = lerp(r.x * W, 0, lt), ty = lerp(r.y * H, 0, lt) - ex * H * 0.5;
-      const tz = lerp(-2600, 0, lt) - ex * 1600;
-      el.style.transform = `translate3d(${f1(tx)}px,${f1(ty)}px,${f1(tz)}px) rotateX(${f1(lerp(r.rx, 0, lt) + ex * 55)}deg) rotateY(${f1(lerp(r.ry, 0, lt))}deg)`;
-      el.style.opacity = f2(lt * (1 - ex));
-    });
-
-    // index: the film shrinks into one tile among the work
-    const iq = easeInOut(norm(p, 0.86, 0.97));
-    const drift = norm(p, 0.975, 1);
-    filmEl.style.transform = `translateX(-50%) translate3d(${f1(S.smx * -14 * iq)}px,${f1(-drift * H * 0.08)}px,0) scale(${(lerp(1, 0.36, iq)).toFixed(4)})`;
-    filmEl.style.setProperty('--f', f1(lerp(baseFeather, 0, iq)) + '%');
-    vignette.style.opacity = f2(1 - iq * 0.7);
-    ambientEl.style.opacity = f2(0.5 * (1 - iq * 0.75));
-
-    const q = norm(p, 0.865, 0.975);
-    indexName.style.opacity = f2(q * 0.9);
-    if (q > 0) indexName.style.transform = `translate(-50%,-50%) translate3d(${f1(S.smx * -26)}px,${f1(S.smy * -14 - drift * H * 0.1)}px,0) scale(${f2(lerp(1.35, 1, easeOut(q)))})`;
-    tilesEl.classList.toggle('is-live', q > 0.7);
-    const TP = 1200;
-    for (const tl of tiles) {
-      const tq = easeOut(norm(q, tl.d, tl.d + 0.55));
-      if (tq <= 0) { if (tl.vis) { tl.el.style.opacity = '0'; tl.vis = false; } continue; }
-      tl.vis = true;
-      const z = lerp(-3200, tl.z, tq) + drift * 500 * (1 + tl.d);
-      const k = (TP - z) / TP;
-      const x = tl.x * W * k + S.smx * (30 + tl.d * 90);
-      const y = (tl.y * H - drift * H * (0.12 + tl.d * 0.2)) * k + S.smy * (20 + tl.d * 60);
-      tl.el.style.opacity = f2(tq);
-      tl.el.style.transform = `translate(-50%,-50%) translate3d(${f1(x)}px,${f1(y)}px,${f1(z)}px) rotateY(${f2(S.smx * -9)}deg) rotateX(${f2(S.smy * 7)}deg)`;
-    }
-
-    // one-shot hits when crossing the cut and the shockwave going down
-    if (S.lastP < CUT && p >= CUT && p - S.lastP < 0.05) impact(1);
-    if (S.lastP < SHOCK && p >= SHOCK && p - S.lastP < 0.05) impact(0.7);
     S.lastP = p;
     S.storyP = p;
   }
 
-  function impact(power) {
+  function impact() {
     if (!reduce) {
       stageInner.classList.remove('is-shake');
       void stageInner.offsetWidth;
@@ -533,7 +436,6 @@
     hud.classList.remove('is-pulse');
     void hud.offsetWidth;
     hud.classList.add('is-pulse');
-    Sound.boom(power);
   }
 
   // ---------- work: stacked screens that slide in and recede backwards ----------
@@ -583,7 +485,7 @@
     }
   }
 
-  // ---------- marquee: speeds up and flips with your scroll ----------
+  // ---------- marquee ----------
   let marqueeDir = 1;
   function updateMarquee(dt) {
     if (Math.abs(S.vel) > 0.5) marqueeDir = S.vel > 0 ? 1 : -1;
@@ -597,32 +499,16 @@
     }
   }
 
-  // ---------- services hover preview ----------
-  function updateServices() {
-    if (!fine) return;
-    const L = layout.services;
-    if (S.y + S.H < L.top || S.y > L.top + L.h) return;
-    const px = pv.x;
-    pv.x = lerp(pv.x, S.cx, 0.14);
-    pv.y = lerp(pv.y, S.cy, 0.14);
-    pv.s = lerp(pv.s, pv.on ? 1 : 0.6, 0.12);
-    const rot = clamp((pv.x - px) * 0.6, -14, 14);
-    const w = svcPreview.offsetWidth, h = svcPreview.offsetHeight;
-    svcPreview.style.transform = `translate3d(${f1(pv.x - w / 2)}px,${f1(pv.y - h / 2)}px,0) rotate(${f2(rot)}deg) scale(${f2(pv.s)})`;
-  }
-
-  // ---------- portal: he walks out, the tunnel flies past you ----------
+  // ---------- portal ----------
   function updatePortal() {
     const L = layout.portal;
     if (S.y + S.H < L.top || S.y > L.top + L.h) { S.portalOpen = 0; return; }
     const w = clamp((S.y - L.top) / (L.h - S.H));
-    filmPortal.render(norm(w, 0.02, 0.76) * (PORTAL_N - 1));
+    filmPortal.render(w);
 
     const push = sstep(0.76, 1, w);
     portalCanvas.style.transform = `scale(${(1 + push * 0.32).toFixed(4)}) translate3d(${f1(S.smx * -10)}px,${f1(S.smy * -8)}px,0)`;
 
-    // the tunnel shows while the door opens, steps aside while he walks out,
-    // then returns and speeds up as you push through the door yourself
     const open = Math.max(sstep(0.1, 0.24, w) * (1 - sstep(0.4, 0.52, w)), sstep(0.78, 0.9, w));
     S.portalOpen = Math.max(open, sstep(0.1, 0.3, w) * (1 - sstep(0.9, 1, w)));
     const rush = w * 2.4 + push * 3;
@@ -648,20 +534,17 @@
   }
 
   // ---------- HUD ----------
-  const CHAPTERS = ['The leap', 'Impact', 'The noise', 'Rise', 'Index', 'Selected work', 'About', 'Services', 'The portal', 'Contact'];
+  const CHAPTERS = ['Overview', 'Selected work', 'About', 'Competencies', 'The portal', 'Contact'];
   const hudState = { ch: -1, read: '', bar: -1 };
-  const fmtAlt = (v) => Math.round(v).toLocaleString('en-US').replace(/,/g, ' ');
   function updateHud() {
-    const L = layout.story;
     const mid = S.y + S.H * 0.5;
-    const p = clamp((S.y - L.top) / (L.h - S.H));
     let ch;
-    if (mid < L.top + L.h) ch = p < 0.44 ? 0 : p < 0.5 ? 1 : p < 0.66 ? 2 : p < 0.86 ? 3 : 4;
-    else if (mid < layout.about.top) ch = 5;
-    else if (mid < layout.services.top) ch = 6;
-    else if (mid < layout.portal.top) ch = 7;
-    else if (mid < layout.contact.top) ch = 8;
-    else ch = 9;
+    if (layout.work && mid < layout.work.top) ch = 0;
+    else if (layout.about && mid < layout.about.top) ch = 1;
+    else if (layout.services && mid < layout.services.top) ch = 2;
+    else if (layout.portal && mid < layout.portal.top) ch = 3;
+    else if (layout.contact && mid < layout.contact.top) ch = 4;
+    else ch = 5;
 
     if (ch !== hudState.ch) {
       hudState.ch = ch;
@@ -669,13 +552,14 @@
       hudName.textContent = CHAPTERS[ch];
     }
     const total = document.documentElement.scrollHeight - S.H;
-    const pct = clamp(S.y / total);
+    const pct = clamp(S.y / Math.max(1, total));
     let read;
-    if (ch <= 1) read = `Altitude ${fmtAlt(lerp(12400, 0, clamp(p / CUT)))} m`;
-    else if (ch <= 3) read = 'Ground level';
-    else if (ch === 4) read = 'Index of work';
-    else if (ch === 5) read = `Case ${(S.workCase || 0) + 1} of 4`;
-    else read = `${Math.round(pct * 100)}% down`;
+    if (ch === 0) read = 'Ready // Scroll to explore';
+    else if (ch === 1) read = `Case ${(S.workCase || 0) + 1} of 4`;
+    else if (ch === 2) read = 'GITAM CSE • 8.46 CGPA';
+    else if (ch === 3) read = 'Core Competencies';
+    else if (ch === 4) read = 'Engineering Gateway';
+    else read = 'Open for Opportunities';
     if (read !== hudState.read) { hudState.read = read; hudRead.textContent = read; }
     const b = Math.round(pct * 1000);
     if (b !== hudState.bar) { hudState.bar = b; hudBar.style.transform = `scaleX(${b / 1000})`; }
@@ -696,7 +580,7 @@
     const t = e.target.closest && e.target.closest('[data-cursor]');
     if (t === cursorTarget) return;
     cursorTarget = t;
-    if (t) { cLabel.textContent = t.dataset.cursor; cursor.classList.add('is-label'); Sound.tick(); }
+    if (t) { cLabel.textContent = t.dataset.cursor; cursor.classList.add('is-label'); }
     else cursor.classList.remove('is-label');
   });
   addEventListener('pointerdown', () => cursor.classList.add('is-down'));
@@ -722,111 +606,6 @@
     });
   }
 
-  // ---------- sound: synthesised, so it can follow your scroll ----------
-  const Sound = {
-    ctx: null, on: false,
-    init() {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return false;
-      const c = (this.ctx = new AC());
-      this.master = c.createGain();
-      this.master.gain.value = 0;
-      this.master.connect(c.destination);
-
-      const len = c.sampleRate * 2;
-      const buf = c.createBuffer(1, len, c.sampleRate);
-      const d = buf.getChannelData(0);
-      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-      this.noise = buf;
-
-      const src = c.createBufferSource();
-      src.buffer = buf; src.loop = true;
-      this.windF = c.createBiquadFilter();
-      this.windF.type = 'bandpass'; this.windF.frequency.value = 400; this.windF.Q.value = 0.8;
-      this.windG = c.createGain(); this.windG.gain.value = 0;
-      src.connect(this.windF).connect(this.windG).connect(this.master);
-      src.start();
-
-      this.droneLP = c.createBiquadFilter();
-      this.droneLP.type = 'lowpass'; this.droneLP.frequency.value = 300;
-      this.droneG = c.createGain(); this.droneG.gain.value = 0;
-      [55, 55.6, 82.4, 110.3].forEach((f) => {
-        const o = c.createOscillator();
-        o.type = 'sawtooth'; o.frequency.value = f;
-        o.connect(this.droneLP); o.start();
-      });
-      this.droneLP.connect(this.droneG).connect(this.master);
-      return true;
-    },
-    set(on) {
-      if (on && !this.ctx && !this.init()) return;
-      this.on = on;
-      if (this.ctx) {
-        if (on) this.ctx.resume();
-        this.master.gain.setTargetAtTime(on ? 0.8 : 0, this.ctx.currentTime, 0.25);
-      }
-      const btn = $('#soundBtn');
-      btn.setAttribute('aria-pressed', String(on));
-      $('span', btn).textContent = on ? 'Sound on' : 'Sound off';
-      html.classList.toggle('sound-on', on);
-    },
-    update() {
-      if (!this.on) return;
-      const t = this.ctx.currentTime;
-      const v = Math.min(Math.abs(S.vel), 80) / 80;
-      const st = layout.story;
-      const inStory = S.y < st.top + st.h;
-      const p = S.storyP || 0;
-      let wind = 0.02 + v * 0.35, freq = 260 + v * 900;
-      if (inStory && p < CUT) { wind = 0.06 + v * 0.6; freq = 380 + v * 1500 + p * 600; }
-      else if (inStory && p < 0.86) { wind = 0.04 + v * 0.3; freq = 180 + v * 400; }
-      this.windG.gain.setTargetAtTime(wind, t, 0.08);
-      this.windF.frequency.setTargetAtTime(freq, t, 0.12);
-      const open = S.portalOpen || 0;
-      this.droneG.gain.setTargetAtTime(open * 0.09, t, 0.4);
-      this.droneLP.frequency.setTargetAtTime(220 + open * 900, t, 0.4);
-    },
-    boom(power) {
-      if (!this.on) return;
-      const c = this.ctx, t = c.currentTime;
-      const o = c.createOscillator();
-      o.type = 'sine';
-      o.frequency.setValueAtTime(150, t);
-      o.frequency.exponentialRampToValueAtTime(30, t + 1.2);
-      const g = c.createGain();
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.9 * power, t + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.7);
-      o.connect(g).connect(this.master);
-      o.start(t); o.stop(t + 1.8);
-      const n = c.createBufferSource();
-      n.buffer = this.noise;
-      const f = c.createBiquadFilter();
-      f.type = 'lowpass';
-      f.frequency.setValueAtTime(4000, t);
-      f.frequency.exponentialRampToValueAtTime(120, t + 1);
-      const ng = c.createGain();
-      ng.gain.setValueAtTime(0.5 * power, t);
-      ng.gain.exponentialRampToValueAtTime(0.0001, t + 1.1);
-      n.connect(f).connect(ng).connect(this.master);
-      n.start(t); n.stop(t + 1.2);
-    },
-    tick() {
-      if (!this.on) return;
-      const c = this.ctx, t = c.currentTime;
-      const o = c.createOscillator();
-      o.type = 'triangle';
-      o.frequency.setValueAtTime(1800, t);
-      o.frequency.exponentialRampToValueAtTime(900, t + 0.05);
-      const g = c.createGain();
-      g.gain.setValueAtTime(0.05, t);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.07);
-      o.connect(g).connect(this.master);
-      o.start(t); o.stop(t + 0.08);
-    },
-  };
-  $('#soundBtn').addEventListener('click', () => Sound.set(!Sound.on));
-
   // ---------- smooth scroll ----------
   const lenis = typeof window.Lenis === 'function'
     ? new window.Lenis({
@@ -837,14 +616,11 @@
       touchMultiplier: 1.4,
     })
     : null;
-  if (lenis) lenis.stop();
-  // handy from the console: freefall.jump('work'), freefall.step() renders one frame
   window.freefall = { lenis, jump: (key) => jump(key), step: () => step(performance.now()) };
 
   // ---------- navigation ----------
   const menu = $('#menu');
   const menuBtn = $('#menuBtn');
-  const menuImg = $('.menu-preview img');
   function setMenu(open) {
     html.classList.toggle('menu-open', open);
     menuBtn.setAttribute('aria-expanded', String(open));
@@ -854,7 +630,6 @@
   }
   menuBtn.addEventListener('click', () => setMenu(!html.classList.contains('menu-open')));
   addEventListener('keydown', (e) => { if (e.key === 'Escape' && html.classList.contains('menu-open')) setMenu(false); });
-  $$('.menu-list a').forEach((a) => a.addEventListener('pointerenter', () => { menuImg.src = a.dataset.img; }));
 
   function targetY(key) {
     if (key === 'top') return 0;
@@ -898,42 +673,17 @@
     setTimeout(() => { copyBtn.textContent = 'Copy email'; }, 2200);
   });
 
-  // Lisbon clock
+  // Visakhapatnam clock (IST)
   const clock = $('#clock');
   const tick = () => {
-    try { clock.textContent = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Lisbon' }).format(new Date()); }
+    try { clock.textContent = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' }).format(new Date()); }
     catch { clock.textContent = new Date().toTimeString().slice(0, 5); }
   };
   tick(); setInterval(tick, 15000);
 
-  // ---------- loader + enter ----------
-  const loader = $('#loader');
-  const loadPct = $('#loadPct'), loadFill = $('#loadFill');
+  // ---------- direct initialization & entrance animation ----------
+  html.classList.add('is-entered');
   $$('.hn').forEach((el, i) => { el.style.transitionDelay = `${0.25 + i * 0.055}s`; });
-
-  function enter(withSound) {
-    if (S.entered) return;
-    S.entered = true;
-    if (withSound) Sound.set(true);
-    loader.classList.add('is-out');
-    document.body.classList.remove('is-locked');
-    html.classList.add('is-entered');
-    if (lenis) lenis.start();
-    measure();
-    setTimeout(() => loader.remove(), 1300);
-  }
-  $$('[data-enter]').forEach((b) => b.addEventListener('click', () => enter(b.dataset.enter === 'sound')));
-
-  fall.load(8, (r) => {
-    const v = Math.round(r * 100);
-    loadPct.textContent = v;
-    loadFill.style.height = v + '%';
-  }).then(() => {
-    portal.load(3);
-    loader.classList.add('is-ready');
-    const first = $('[data-enter="sound"]');
-    if (first && !S.entered) first.focus({ preventScroll: true });
-  });
 
   // ---------- main loop ----------
   buildWorld();
@@ -963,11 +713,9 @@
     updateWork();
     updateAbout();
     updateMarquee(dt);
-    updateServices();
     updatePortal();
     updateHud();
     updateCursor();
-    Sound.update();
   }
   requestAnimationFrame(loop);
 })();
